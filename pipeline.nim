@@ -1,5 +1,6 @@
 import std/[osproc, streams, strutils, asyncdispatch]
 import config, telemetry
+import mini_ia
 
 const FrameWidth = 1280
 const FrameHeight = 720
@@ -98,4 +99,5 @@ proc runPipeline*(state: TelemetryState) {.async.} =
       await sleepAsync(5000)
       continue
 
-    await sleepAsync(2000)
+    # Mini IA deste programa ajusta o reinicio do pipeline (sem dados: 2s).
+    await sleepAsync(novaMiniIaRestream().esperaReinicioPipelineMs(MedidasRestream()))
