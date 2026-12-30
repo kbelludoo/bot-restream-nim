@@ -21,3 +21,5 @@ Este programa tem uma mini IA dentro dele (`mini_ia.nim`), especialista somente 
 `ts=<epoch> entradas=<csv> ajuste=<saida> resultado=bom|ruim pesos=<hex ternário>`.
 Ao abrir, a mini IA relê o log e retoma os pesos da última linha
 válida, sem perder o que coletou; apagar o arquivo zera o aprendizado.
+
+**Aprendizado no loop:** em `pipeline.nim` a instancia e persistente e o sinal e real: pipeline estavel >= 60s apos a espera = `bom`, queda antes disso ou FFmpeg que nem inicia = `ruim`, com medidas reais (quedas/erros recentes com decaimento, minutos estavel, destinos ativos); sem dados a espera segue 2s (5s no erro de inicio).
