@@ -1,10 +1,22 @@
-import std/[osproc, streams, strutils, asyncdispatch]
+import std/[osproc, streams, strutils, asyncdispatch, times]
 import config, telemetry
 import mini_ia
 
 const FrameWidth = 1280
 const FrameHeight = 720
 const FrameSize = FrameWidth * FrameHeight * 4
+const EstavelMinSeg* = 60.0  ## pipeline estavel a partir daqui = ciclo bom
+
+proc cicloPipelineFuncionou*(duracaoSeg: float): bool =
+  ## Sinal real do loop: FFmpeg que ficou estavel >= 60s apos a espera
+  ## ajustada = bom; terminou antes (queda) ou nem iniciou = ruim.
+  duracaoSeg >= EstavelMinSeg
+
+proc medidasPipeline*(quedasRecentes, errosFfmpeg, minutosEstavel,
+                      destinosAtivos: float): MedidasRestream =
+  MedidasRestream(quedasRecentes: quedasRecentes, errosFfmpeg: errosFfmpeg,
+                  minutosEstavel: minutosEstavel,
+                  destinosAtivos: destinosAtivos)
 
 proc runPipeline*(state: TelemetryState) {.async.} =
   let cfg = state.config
@@ -30,9 +42,20 @@ proc runPipeline*(state: TelemetryState) {.async.} =
     frameBuffer[idx + 2] = chr(12)
     frameBuffer[idx + 3] = chr(255)
 
+  # Mini IA persistente do loop (molde do bot-template): medidas reais
+  # antes da espera, registrarResultado com o mesmo vetor quando o
+  # pipeline seguinte mostra se a espera funcionou. Sem dados: 2s/5s.
+  var ia = novaMiniIaRestream()
+  var quedasRecentes = 0.0
+  var errosFfmpeg = 0.0
+  var minutosEstavel = 0.0
+  var pendente = false
+  var medidasPendentes = MedidasRestream()
+
   while true:
     echo "[Stream] Disparando pipeline nativo FFmpeg para os destinos RTMP..."
     var process: Process
+    let inicioCiclo = epochTime()
     try:
       let args = [
         "-hide_banner",
@@ -90,14 +113,43 @@ proc runPipeline*(state: TelemetryState) {.async.} =
 
         await sleepAsync(intervalMs)
 
-      echo "[Stream] FFmpeg finalizado. Reiniciando em 2s..."
       process.close()
     except CatchableError as e:
-      echo "[Stream] Erro ao iniciar ffmpeg: ", e.msg, ". Tentando em 5s..."
+      # Nem iniciou: ciclo ruim para a espera anterior, se havia.
+      if pendente:
+        ia.registrarResultado(medidasPendentes, funcionou = false)
+        pendente = false
+      errosFfmpeg = errosFfmpeg * 0.8 + 1.0
+      quedasRecentes *= 0.8
+      minutosEstavel = 0.0
+      let mErro = medidasPipeline(quedasRecentes, errosFfmpeg,
+                                  minutosEstavel, teeTargets.len.float)
+      # Base 5000 preserva a espera antiga deste caminho sem dados.
+      let esperaErro = ia.esperaReinicioPipelineMs(mErro, base = 5000)
+      echo "[Stream] Erro ao iniciar ffmpeg: ", e.msg,
+           ". Tentando em ", esperaErro, "ms..."
       if process != nil:
         try: process.close() except CatchableError: discard
-      await sleepAsync(5000)
+      medidasPendentes = mErro
+      pendente = true
+      await sleepAsync(esperaErro)
       continue
 
-    # Mini IA deste programa ajusta o reinicio do pipeline (sem dados: 2s).
-    await sleepAsync(novaMiniIaRestream().esperaReinicioPipelineMs(MedidasRestream()))
+    # Resultado real do ciclo que rodou apos a espera anterior.
+    let duracaoSeg = epochTime() - inicioCiclo
+    if pendente:
+      ia.registrarResultado(medidasPendentes,
+                            cicloPipelineFuncionou(duracaoSeg))
+      pendente = false
+    quedasRecentes *= 0.8
+    if not cicloPipelineFuncionou(duracaoSeg): quedasRecentes += 1.0
+    errosFfmpeg *= 0.8
+    minutosEstavel = duracaoSeg / 60.0
+    let m = medidasPipeline(quedasRecentes, errosFfmpeg, minutosEstavel,
+                            teeTargets.len.float)
+    let espera = ia.esperaReinicioPipelineMs(m)
+    echo "[Stream] FFmpeg finalizado apos ", int(duracaoSeg),
+         "s. Reiniciando em ", espera, "ms..."
+    medidasPendentes = m
+    pendente = true
+    await sleepAsync(espera)

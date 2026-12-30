@@ -13,7 +13,7 @@ suite "mini IA bot-restream-nim":
     check desempacotarTernario(bytes, 20) == pesos
 
   test "sem dados devolve a base e extremo respeita o limite":
-    let ia = novaMiniIaRestream()
+    let ia = novaMiniIaRestream("")
     check ia.esperaReinicioPipelineMs(MedidasRestream()) == AjusteBase
     var m = MedidasRestream()
     m.quedasRecentes = 1000.0
@@ -21,7 +21,7 @@ suite "mini IA bot-restream-nim":
     check ajuste >= AjusteMinimo and ajuste <= AjusteMaximo
 
   test "aprendizado muda a saida":
-    var ia = novaMiniIaRestream()
+    var ia = novaMiniIaRestream("")
     var m = MedidasRestream()
     m.quedasRecentes = 5.0
     let antes = ia.esperaReinicioPipelineMs(m)
@@ -61,3 +61,54 @@ suite "log persistente mini IA bot-restream-nim":
     writeFile(caminho, "lixo sem pesos\npesos=zz\npesos=\n")
     check novaMiniIaRestream(caminho).pesos == novaMiniIaRestream("").pesos
     removeFile(caminho)
+
+import pipeline
+
+suite "aprendizado no loop bot-restream-nim":
+  test "sinal do ciclo: estavel >=60s bom, queda antes ruim":
+    check cicloPipelineFuncionou(3600.0)
+    check cicloPipelineFuncionou(60.0)
+    check not cicloPipelineFuncionou(59.9)
+    check not cicloPipelineFuncionou(0.0)
+
+  test "ciclos com queda gravam log, retomam e mudam a espera":
+    let caminho = getTempDir() / "mini_ia_loop_teste_bot-restream-nim.log"
+    removeFile(caminho)
+    var ia = novaMiniIaRestream(caminho)
+    # Sem dados: espera padrao preservada (2s normal, 5s erro de inicio).
+    check ia.esperaReinicioPipelineMs(MedidasRestream()) == 2000
+    check ia.esperaReinicioPipelineMs(MedidasRestream(), base = 5000) == 5000
+    # Mesmo fluxo de pipeline.nim: espera com medidas reais, depois
+    # registrarResultado(pendente, cicloPipelineFuncionou(duracao)).
+    var quedas = 0.0
+    var erros = 0.0
+    var pendente = false
+    var medidasPendentes = MedidasRestream()
+    var esperaAntes = 0
+    for i in 1 .. 30:
+      let duracaoSeg = 5.0  # FFmpeg caiu rapido todo ciclo
+      if pendente:
+        ia.registrarResultado(medidasPendentes,
+                              cicloPipelineFuncionou(duracaoSeg))
+      quedas = quedas * 0.8 + 1.0
+      erros *= 0.8
+      let m = medidasPipeline(quedas, erros, duracaoSeg / 60.0, 3.0)
+      if i == 2: esperaAntes = ia.esperaReinicioPipelineMs(m)
+      medidasPendentes = m
+      pendente = true
+    let esperaDepois = ia.esperaReinicioPipelineMs(medidasPendentes)
+    check fileExists(caminho)
+    let conteudo = readFile(caminho)
+    check conteudo.count("resultado=ruim") == 29  # 1o ciclo sem pendente
+    echo "  loop: espera ciclo2=", esperaAntes, " apos 29 quedas=",
+         esperaDepois, " quedasRecentes=", quedas, " pesos=", ia.pesos
+    check esperaDepois != esperaAntes
+    check esperaDepois >= AjusteMinimo and esperaDepois <= AjusteMaximo
+    var ia2 = novaMiniIaRestream(caminho)
+    check ia2.pesos == ia.pesos
+    removeFile(caminho)
+    # Log impossivel nao derruba o aprendizado.
+    var iaSemLog = novaMiniIaRestream(
+      getTempDir() / "pasta_que_nao_existe_xyz" / "mini_ia.log")
+    iaSemLog.registrarResultado(medidasPipeline(5.0, 0.0, 0.0, 3.0), false)
+    check iaSemLog.esperaReinicioPipelineMs(MedidasRestream()) == 2000
